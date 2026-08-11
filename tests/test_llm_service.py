@@ -453,44 +453,48 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
+    async def _assert_timeout_cancels_handler(self, run_in_parallel: bool):
+        service, frames = self._service(
+            function_call_timeout_secs=self.TIMEOUT, run_in_parallel=run_in_parallel
+        )
+        if not run_in_parallel:
+            await service._create_sequential_runner_task()
+
+        side_effects = []
+        rolled_back = []
+
+        async def slow(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+                side_effects.append(params.tool_call_id)
+                await params.result_callback({"ok": True})
+            except asyncio.CancelledError:
+                rolled_back.append(params.tool_call_id)
+                raise
+
+        service.register_function("slow", slow)
+        await self._run_call(service, "slow")
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(side_effects, [])
+        self.assertEqual(rolled_back, ["call_1"])
+        self.assertEqual(
+            [type(frame) for frame in frames],
+            [
+                FunctionCallsStartedFrame,
+                FunctionCallInProgressFrame,
+                FunctionCallCancelFrame,
+            ],
+        )
+
+        if not run_in_parallel:
+            await service._cancel_sequential_runner_task()
+
     async def test_timeout_cancels_handler_before_its_side_effect(self):
-        for run_in_parallel in (True, False):
-            with self.subTest(run_in_parallel=run_in_parallel):
-                service, frames = self._service(
-                    function_call_timeout_secs=self.TIMEOUT, run_in_parallel=run_in_parallel
-                )
-                if not run_in_parallel:
-                    await service._create_sequential_runner_task()
+        await self._assert_timeout_cancels_handler(run_in_parallel=True)
 
-                side_effects = []
-                rolled_back = []
-
-                async def slow(params: FunctionCallParams):
-                    try:
-                        await asyncio.sleep(self.HANDLER_DURATION)
-                        side_effects.append(params.tool_call_id)
-                        await params.result_callback({"ok": True})
-                    except asyncio.CancelledError:
-                        rolled_back.append(params.tool_call_id)
-                        raise
-
-                service.register_function("slow", slow)
-                await self._run_call(service, "slow")
-                await asyncio.sleep(self.SETTLE)
-
-                self.assertEqual(side_effects, [])
-                self.assertEqual(rolled_back, ["call_1"])
-                self.assertEqual(
-                    [type(frame) for frame in frames],
-                    [
-                        FunctionCallsStartedFrame,
-                        FunctionCallInProgressFrame,
-                        FunctionCallCancelFrame,
-                    ],
-                )
-
-                if not run_in_parallel:
-                    await service._cancel_sequential_runner_task()
+    async def test_timeout_cancels_handler_before_its_side_effect_sequentially(self):
+        await self._assert_timeout_cancels_handler(run_in_parallel=False)
 
     async def test_timeout_notifies_application_code(self):
         service, _ = self._service(function_call_timeout_secs=self.TIMEOUT)
